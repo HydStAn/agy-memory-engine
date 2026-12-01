@@ -45,7 +45,7 @@ def get_config(key: str, default: str = "") -> str:
 
 
 # --- Model Configuration ---
-DEFAULT_MODEL = "gemini-3.8-flash-low"
+DEFAULT_MODEL = "gemini-4-hydrogen-low"
 MODEL_NAME = get_config("AGY_MEMORY_MODEL", DEFAULT_MODEL)
 CONSOLIDATION_MODEL_NAME = get_config("AGY_CONSOLIDATION_MODEL", "")
 CACHE_PATH = os.path.expanduser(get_config("AGY_MEMORY_CACHE", str(Path.home() / ".gemini" / "memory_model_cache.txt")))

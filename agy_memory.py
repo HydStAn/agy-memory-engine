@@ -239,7 +239,7 @@ def discover_and_cache_latest_flash_low_model() -> str:
         lines = res.stdout.splitlines()
         for line in lines:
             parts = line.strip().split()
-            if parts and "flash" in parts[0].lower() and "low" in parts[0].lower():
+            if parts and ("flash" in parts[0].lower() or "hydrogen" in parts[0].lower()) and "low" in parts[0].lower():
                 model_id = parts[0]
                 try:
                     os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
