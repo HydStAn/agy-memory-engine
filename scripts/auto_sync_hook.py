@@ -127,6 +127,9 @@ def main():
     internal_markers = [
         "Multi-Layer Cognitive Memory Engine",
         "Du bist Stephans persönlicher autonomer KI-Assistent in Zürich für das Paket",
+        "Du bist Stephans technischer System- und Infrastruktur-Watchdog",
+        "Du bist Stephans persönlicher Kommunikations-Assistent",
+        "Generate a 1-emoji plus 4-5 letter ultra-compact topic label",
         "PROFIL Stephan:",
         "TPA BOT REPORT",
         "STATUS-SNAPSHOT [Paket:",

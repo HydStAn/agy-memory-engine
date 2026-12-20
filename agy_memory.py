@@ -1049,14 +1049,20 @@ def _sync_turn_inner(user_prompt: str, assistant_response: str, dry_run: bool = 
                 conn.execute('INSERT OR IGNORE INTO batch_receipts(batch_id,result_json) VALUES (?,?)', (batch_id, json.dumps(empty_res)))
         return empty_res
 
-    inv = get_existing_database_inventory()
-    inv_for_prompt = {
-        "facts": inv.get("fact_keys", []),
-        "episodes": inv.get("episodes", []),
-        "learnings": inv.get("learnings", []),
-    }
-    inv_context = json.dumps(inv_for_prompt, ensure_ascii=False)
     relevant_existing = _fetch_relevant_existing_context(f"{user_prompt}\n{assistant_response}")
+    inv_for_prompt = {
+        "facts": [e["id"] for e in relevant_existing.get("facts", [])],
+        "episodes": [
+            {"id": e["id"], "title": e.get("title", ""), "topic": e.get("topic", ""), "status": e.get("status", "")}
+            for e in relevant_existing.get("episodes", [])
+        ],
+        "learnings": [e["id"] for e in relevant_existing.get("learnings", [])],
+    }
+    inv_context = (
+        json.dumps(inv_for_prompt, ensure_ascii=False)
+        if any(inv_for_prompt.values())
+        else "(No matching existing entries found for this turn — create specific new IDs if persisting.)"
+    )
     existing_content_block = ""
     if any(relevant_existing.values()):
         existing_content_block = (
