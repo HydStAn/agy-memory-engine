@@ -1,9 +1,9 @@
-# AGY Memory Engine (v2.7.0)
+# AGY Memory Engine (v2.8.0)
 
 > Security & Runtime Hardening: see [runtime setup and audit coverage](docs/HARDENING.md). Automatic extraction uses a tool-free inference path (`AGY_MEMORY_INFERENCE_URL` or native `agy` CLI) and never launches an unrestricted agent. Failed extraction retains pending turns. Schema upgrades run on first engine access; restart all clients together for rollout.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: 249/249 Passing](https://img.shields.io/badge/Tests-249%2F249%20Passed-brightgreen.svg)]()
+[![Tests: 263/263 Passing](https://img.shields.io/badge/Tests-263%2F263%20Passed-brightgreen.svg)]()
 
 > Lightweight, high-performance, standalone dynamic cognitive memory layer for Google Antigravity (`agy`) and autonomous agent frameworks.
 
@@ -92,10 +92,10 @@ Pure FTS5 struggles with *vocabulary mismatch*: If a user asks in everyday conve
  
 **The solution starting in v2.2.0: In-Process Hybrid Search (sqlite-vec + FastEmbed)**
 Instead of introducing a heavy server backend, v2.2.0 combines the best of both worlds:
-1. **Ultra-fast CLI Prefetch (< 2ms):** The synchronous pre-invocation hook remains unchanged on pure FTS5 + trigram decomposition for compound words — zero perceptible latency in chat.
-2. **In-Process Vector Extension (`sqlite-vec`):** Runs natively in C directly inside the SQLite process (SIMD-accelerated, zero daemon, zero network hop).
-3. **Lightweight Local Embeddings (`fastembed`):** Powered by ONNX Runtime with `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensions, ~9ms inference time, outstanding multilingual semantics).
-4. **Reciprocal Rank Fusion (RRF):** Mathematically blends BM25 results (100% precision for IPs, IDs, exact names) and vector distance (understanding vague concepts and synonyms).
+1. **Unified Hybrid Core (`retrieval.py`):** CLI `prefetch`, MCP `search_memory`, and Web Dashboard `_handle_search` share a single pipeline combining weighted BM25 FTS5, cosine `sqlite-vec` search, typo fallback, and 1-hop entity graph expansion. Pass `--lexical-only` / `--fast` to `agy_memory.py prefetch` to skip the ONNX model load for `< 2 ms` cold CLI runs.
+2. **In-Process Vector Extension (`sqlite-vec`):** Runs natively in C directly inside the SQLite process (`distance_metric=cosine`, SIMD-accelerated, zero daemon, zero network hop) with L2-normalized embeddings, an `np.isfinite()` NaN/Inf guard, and a configurable cutoff (`AGY_VECTOR_MAX_COSINE_DISTANCE=0.65`).
+3. **Lightweight Local Embeddings (`fastembed`):** Powered by ONNX Runtime with `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensions, ~15ms warm inference time, strong multilingual semantics) and automatic model/dimension drift reconciliation in `schema.py`.
+4. **Reciprocal Rank Fusion (RRF):** Over-fetches `max(20, limit * 4)` candidates from each branch, blends weighted BM25 results (precision for IPs, IDs, exact names) with cosine vector distance (paraphrases and synonyms), and applies unified post-RRF episode status weighting (`active > cooling > historic > resolved`).
 5. **Automatic Synchronization:** Background workers (`memory_worker.py`) and MCP storage tools index vectors transparently in the background; SQLite cascade triggers handle deletions automatically.
 
 ---
@@ -146,8 +146,9 @@ python3 agy_memory.py add --id "infra.server.ip" --category "infra" --fact "Home
 # 2. Add a personal learning / heuristic (Layer 3)
 python3 agy_memory.py add-learning --id "workflow.email.style" --category "communication" --insight "Keep email replies strictly under 3 bullet points." --keywords "email communication reply rule"
 
-# 3. Test sub-millisecond prefetch (< 2ms)
+# 3. Test hybrid prefetch (or fast cold lexical-only mode < 2ms)
 python3 agy_memory.py prefetch "server"
+python3 agy_memory.py prefetch --lexical-only "server"
 ```
 
 ---
@@ -332,11 +333,19 @@ AGY_MEMORY_INFERENCE_URL=
 AGY_MEMORY_INFERENCE_MODEL=
 AGY_MEMORY_INFERENCE_KEY=
 
-# Jev relevance gate: one evaluation-model call per retrieval drops memory
-# candidates that do not serve the request. Fail-open: without a key or on any
-# error every candidate is kept. Key falls back to ~/.config/agy/sage.env.
+# Embedding model & dimension (multilingual ~50 languages, 0.22 GB)
+AGY_EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+AGY_EMBEDDING_DIM=384
+
+# Vector search cosine distance cutoff (0.0 = identical, 1.0 = orthogonal).
+# Candidates with distance > cutoff are discarded before RRF fusion.
+AGY_VECTOR_MAX_COSINE_DISTANCE=0.65
+
+# Jev relevance gate (opt-in, disabled by default): one evaluation-model call
+# per retrieval drops memory candidates that do not serve the request. Fail-open:
+# without a key or on any error every candidate is kept.
 AGY_JEV_API_KEY=
-AGY_MEMORY_JEV_GATE=true
+AGY_MEMORY_JEV_GATE=false
 AGY_MEMORY_JEV_GATE_FLOOR=0.75
 AGY_MEMORY_JEV_GATE_TIMEOUT=6
 # Skip the call only when the candidate set is tiny AND short.
@@ -346,9 +355,9 @@ AGY_MEMORY_JEV_GATE_MIN_CHARS=600
 
 ---
 
-## Jev relevance gate
+## Jev relevance gate (opt-in)
 
-Retrieval results pass through one evaluation-model call before they reach the agent. Each candidate is scored against the request in a single batched question set; candidates below `AGY_MEMORY_JEV_GATE_FLOOR` are dropped. This keeps unrelated facts, episodes, and learnings out of the agent context. The gate covers both `search_memory` and `prefetch`.
+Disabled by default (`AGY_MEMORY_JEV_GATE=false`). When enabled with a valid `AGY_JEV_API_KEY`, retrieval results pass through one evaluation-model call before they reach the agent. Each candidate is scored against the request in a single batched question set; candidates below `AGY_MEMORY_JEV_GATE_FLOOR` are dropped. The gate covers both `search_memory` and `prefetch`.
 
 The call is skipped when the candidate set is smaller than `AGY_MEMORY_JEV_GATE_MIN_ITEMS` and shorter than `AGY_MEMORY_JEV_GATE_MIN_CHARS`. Many small candidates still get gated. Every failure mode fails open: a missing key, a timeout, or an unparseable answer keeps all candidates.
 
@@ -440,12 +449,29 @@ Registers the transcript collector on every agent turn stop:
 
 ```bash
 python3 -m unittest discover tests/ -v
-# Ran 249 tests (OK)
+# Ran 263 tests (OK)
 ```
 
 ---
 
 ## 🚀 Release Notes
+
+### v2.8.0 (2026-12-30)
+- **Unified Hybrid Retrieval Core (`retrieval.py`)**:
+  - Consolidated CLI `prefetch`, MCP `search_memory`, and Web Dashboard `_handle_search` onto a single retrieval pipeline, eliminating feature drift between entry points.
+  - All paths now benefit from typo/fuzzy fallback (`difflib`) and 1-hop entity graph expansion (`entity_links` + `linked_context`), plus a new `--lexical-only` / `--fast` flag on `agy_memory.py prefetch` for fast cold CLI execution.
+- **Cosine Vector Search & Index Safety (`SCHEMA_VERSION=213`)**:
+  - Migrated `vec_memories`, `vec_episodes`, and `vec_learnings` from unnormalized L2 distance to `distance_metric=cosine` (`repr_version='v2_cosine'`), with L2 unit-norm normalization and an `np.isfinite()` NaN/Inf rejection guard in `embedder.py`.
+  - Added configurable `AGY_VECTOR_MAX_COSINE_DISTANCE=0.65` cutoff to drop high-distance candidates before fusion.
+  - Added automatic `_reconcile_vector_model_config()` drift reconciliation in `schema.py` so changing `AGY_EMBEDDING_MODEL` or `AGY_EMBEDDING_DIM` rebuilds `vec_*` tables and re-queues embeddings automatically (also keeps an INT8 ONNX alias fallback for `jinaai/jina-embeddings-v2-base-de` against ARM64 FP16 NaNs).
+- **Weighted BM25, RRF Over-Fetching & Status Aging**:
+  - Switched FTS5 queries to weighted `bm25()` column scoring (`id`/`title`/`keywords` boosted over `narrative`), added pre-fusion over-fetching (`max(20, limit * 4)`), and applied episode status weighting (`active: 1.25`, `cooling: 1.0`, `historic: 0.80`, `resolved: 0.75`) uniformly after RRF.
+- **German Stopword & Stemming Tuning**:
+  - Expanded German stopwords (`bei`, `über`, `ich`, `mir`, `soll`, `nochmal`, etc.), prevented short inflection stems from degrading known vocab tokens (e.g. `server` → `serv`), and skipped compound splitting for words already present in vocabulary.
+- **Jev Relevance Gate Opt-In**:
+  - Changed `AGY_MEMORY_JEV_GATE` default from `true` to `false` (no external paid service required out of the box).
+- **Verification**:
+  - Added `tests/test_retrieval_optimizations.py` (13 new tests) and default-disabled test in `tests/test_jev_gate.py`; full suite at **263/263 passing**.
 
 ### v2.7.0 (2026-11-26)
 - **Why this release (Lessons from Long-Term Real-Life Operation)**:

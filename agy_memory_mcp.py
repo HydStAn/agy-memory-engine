@@ -20,6 +20,7 @@ from mcp.server.fastmcp import FastMCP
 
 from schema import db_session, get_db_generation
 from jev_gate import gate_relevant
+from retrieval import hybrid_retrieve
 from vector_index import get_active_model_fingerprint, drain_vector_jobs
 from config import VECTOR_SEARCH_ENABLED
 from agy_memory import (
@@ -82,207 +83,55 @@ def search_memory(query: str, limit: int = 5) -> str:
         return json.dumps(empty_envelope, ensure_ascii=False, indent=2)
 
     with db_session() as conn:
-        cursor = conn.cursor()
-        vocab = get_all_vocabulary(cursor)
-        words = extract_multilingual_tokens(str(query).strip(), vocab)
-        # --- Lexical Search (FTS5) ---
-        fts_facts = []
-        fts_episodes = []
-        fts_learnings = []
-        fts_query = None
-        if words:
-            fts_terms = [f'"{w}"*' if len(w) >= 4 else f'"{w}"' for w in words]
-            fts_query = " OR ".join(fts_terms)
+        retrieved = hybrid_retrieve(
+            conn,
+            str(query).strip(),
+            limit_facts=clamped_limit,
+            limit_episodes=clamped_limit,
+            limit_learnings=clamped_limit,
+            include_preferences=False,
+            exclude_preference_facts=False,
+            use_vectors=True,
+            include_graph_links=True,
+            graph_link_limit=clamped_limit,
+            apply_jev_gate=True,
+        )
 
-            # Facts via JOIN (ranked by relevance)
-            cursor.execute("""
-                SELECT m.id, m.category, m.fact 
-                FROM memories m
-                JOIN memories_fts f ON m.id = f.id
-                WHERE memories_fts MATCH ?
-                ORDER BY f.rank
-                LIMIT ?
-            """, (fts_query, clamped_limit))
-            fts_facts = [{"type": "fact", "id": r[0], "category": r[1], "content": r[2]} for r in cursor.fetchall()]
+    facts = [
+        {"type": "fact", "id": r["id"], "category": r["category"], "content": r["fact"]}
+        for r in retrieved["facts"]
+    ]
+    episodes = [
+        {
+            "type": "episode",
+            "id": r["id"],
+            "topic": r["topic"],
+            "title": r["title"],
+            "period": r["period"],
+            "status": r["status"],
+            "narrative": r["narrative"],
+            "stance": r["stance"],
+        }
+        for r in retrieved["episodes"]
+    ]
+    learnings = [
+        {
+            "type": "learning",
+            "id": r["id"],
+            "category": r["category"],
+            "insight": r["insight"],
+            "context": r["context"],
+        }
+        for r in retrieved["learnings"]
+    ]
 
-            # Episodes via JOIN (ranked with status weighting: active > cooling > historic/resolved)
-            cursor.execute("""
-                SELECT e.id, e.topic, e.title, e.period, e.status, e.narrative, e.stance
-                FROM episodes e
-                JOIN episodes_fts f ON e.id = f.id
-                WHERE episodes_fts MATCH ?
-                ORDER BY 
-                    CASE e.status 
-                        WHEN 'active' THEN 1 
-                        WHEN 'cooling' THEN 2 
-                        ELSE 3 
-                    END ASC,
-                    f.rank ASC
-                LIMIT ?
-            """, (fts_query, clamped_limit))
-            fts_episodes = [{
-                "type": "episode",
-                "id": r[0],
-                "topic": r[1],
-                "title": r[2],
-                "period": r[3],
-                "status": r[4],
-                "narrative": r[5],
-                "stance": r[6]
-            } for r in cursor.fetchall()]
-
-            # Learnings via JOIN (ranked by relevance)
-            cursor.execute("""
-                SELECT l.id, l.category, l.insight, l.context
-                FROM learnings l
-                JOIN learnings_fts f ON l.id = f.id
-                WHERE learnings_fts MATCH ?
-                ORDER BY f.rank
-                LIMIT ?
-            """, (fts_query, clamped_limit))
-            fts_learnings = [{
-                "type": "learning",
-                "id": r[0],
-                "category": r[1],
-                "insight": r[2],
-                "context": r[3]
-            } for r in cursor.fetchall()]
-
-        # --- Semantic Vector Search (sqlite-vec) with Freshness Pre-filtering ---
-        vec_facts = []
-        vec_episodes = []
-        vec_learnings = []
-        if HAS_EMBEDDER and VECTOR_SEARCH_ENABLED and embed_text:
-            query_emb = embed_text(str(query).strip())
-            if query_emb is not None:
-                cur_gen = get_db_generation(conn)
-                active_fp = get_active_model_fingerprint(conn)
-
-                # Semantic search in vec_memories
-                try:
-                    cursor.execute("""
-                        WITH eligible AS (
-                            SELECT s.entity_id
-                            FROM vector_index_state s
-                            JOIN memories m ON m.id = s.entity_id
-                            JOIN entity_revisions r ON r.entity_type = 'memories' AND r.entity_id = s.entity_id
-                            WHERE s.entity_type = 'memories'
-                              AND s.indexed_revision = r.revision
-                              AND s.generation = ?
-                              AND s.model_fingerprint = ?
-                        )
-                        SELECT m.id, m.category, m.fact, v.distance
-                        FROM vec_memories v
-                        JOIN memories m ON m.id = v.id
-                        WHERE v.embedding MATCH ? AND k = ? AND v.id IN eligible
-                        ORDER BY v.distance ASC
-                    """, (cur_gen, active_fp, query_emb, clamped_limit))
-                    vec_facts = [{"type": "fact", "id": r[0], "category": r[1], "content": r[2]} for r in cursor.fetchall()]
-                except Exception as e:
-                    if log_vec_query_failure:
-                        log_vec_query_failure("vec_memories", e)
-
-                # Semantic search in vec_episodes
-                try:
-                    cursor.execute("""
-                        WITH eligible AS (
-                            SELECT s.entity_id
-                            FROM vector_index_state s
-                            JOIN episodes e ON e.id = s.entity_id
-                            JOIN entity_revisions r ON r.entity_type = 'episodes' AND r.entity_id = s.entity_id
-                            WHERE s.entity_type = 'episodes'
-                              AND s.indexed_revision = r.revision
-                              AND s.generation = ?
-                              AND s.model_fingerprint = ?
-                        )
-                        SELECT e.id, e.topic, e.title, e.period, e.status, e.narrative, e.stance, v.distance
-                        FROM vec_episodes v
-                        JOIN episodes e ON e.id = v.id
-                        WHERE v.embedding MATCH ? AND k = ? AND v.id IN eligible
-                        ORDER BY v.distance ASC
-                    """, (cur_gen, active_fp, query_emb, clamped_limit))
-                    vec_episodes = [{
-                        "type": "episode",
-                        "id": r[0],
-                        "topic": r[1],
-                        "title": r[2],
-                        "period": r[3],
-                        "status": r[4],
-                        "narrative": r[5],
-                        "stance": r[6]
-                    } for r in cursor.fetchall()]
-                except Exception as e:
-                    if log_vec_query_failure:
-                        log_vec_query_failure("vec_episodes", e)
-
-                # Semantic search in vec_learnings
-                try:
-                    cursor.execute("""
-                        WITH eligible AS (
-                            SELECT s.entity_id
-                            FROM vector_index_state s
-                            JOIN learnings l ON l.id = s.entity_id
-                            JOIN entity_revisions r ON r.entity_type = 'learnings' AND r.entity_id = s.entity_id
-                            WHERE s.entity_type = 'learnings'
-                              AND s.indexed_revision = r.revision
-                              AND s.generation = ?
-                              AND s.model_fingerprint = ?
-                        )
-                        SELECT l.id, l.category, l.insight, l.context, v.distance
-                        FROM vec_learnings v
-                        JOIN learnings l ON l.id = v.id
-                        WHERE v.embedding MATCH ? AND k = ? AND v.id IN eligible
-                        ORDER BY v.distance ASC
-                    """, (cur_gen, active_fp, query_emb, clamped_limit))
-                    vec_learnings = [{
-                        "type": "learning",
-                        "id": r[0],
-                        "category": r[1],
-                        "insight": r[2],
-                        "context": r[3]
-                    } for r in cursor.fetchall()]
-                except Exception as e:
-                    if log_vec_query_failure:
-                        log_vec_query_failure("vec_learnings", e)
-
-        # --- Reciprocal Rank Fusion (RRF) ---
-        if HAS_EMBEDDER and reciprocal_rank_fusion:
-            facts = reciprocal_rank_fusion(fts_facts, vec_facts, limit=clamped_limit)
-            episodes = reciprocal_rank_fusion(fts_episodes, vec_episodes, limit=clamped_limit)
-            learnings = reciprocal_rank_fusion(fts_learnings, vec_learnings, limit=clamped_limit)
-        else:
-            facts = fts_facts[:clamped_limit]
-            episodes = fts_episodes[:clamped_limit]
-            learnings = fts_learnings[:clamped_limit]
-
-        # --- Jev relevance gate (one call, fail-open) ---
-        gate_texts = ([f["content"] for f in facts]
-                      + [f"{e['title']} {e['narrative']} {e.get('stance', '')}" for e in episodes]
-                      + [f"{l['insight']} {l['context']}" for l in learnings])
-        mask = gate_relevant(str(query), gate_texts)
-        n_facts, n_episodes = len(facts), len(episodes)
-        facts = [item for item, keep in zip(facts, mask[:n_facts]) if keep]
-        episodes = [item for item, keep in zip(episodes, mask[n_facts:n_facts + n_episodes]) if keep]
-        learnings = [item for item, keep in zip(learnings, mask[n_facts + n_episodes:]) if keep]
-
-        # Entity links (lexical FTS query)
-        entity_links = []
-        if words and fts_query:
-            cursor.execute("""
-                SELECT l.source_id, l.target_id, l.relation
-                FROM entity_links l
-                JOIN entity_links_fts f ON l.source_id = f.source_id AND l.target_id = f.target_id AND l.relation = f.relation
-                WHERE entity_links_fts MATCH ?
-                LIMIT ?
-            """, (fts_query, clamped_limit))
-            entity_links = [{"source": r[0], "target": r[1], "relation": r[2]} for r in cursor.fetchall()]
-
-        return json.dumps({
-            "facts": facts,
-            "episodes": episodes,
-            "learnings": learnings,
-            "entity_links": entity_links
-        }, ensure_ascii=False, indent=2)
+    return json.dumps({
+        "facts": facts,
+        "episodes": episodes,
+        "learnings": learnings,
+        "entity_links": retrieved["entity_links"],
+        "linked_context": retrieved["linked_context"],
+    }, ensure_ascii=False, indent=2)
 
 
 def _trigger_bg_drain():

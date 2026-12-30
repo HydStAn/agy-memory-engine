@@ -57,6 +57,21 @@ EMBEDDING_DIM = int(get_config("AGY_EMBEDDING_DIM", "384"))
 VECTOR_SEARCH_ENABLED = get_config("AGY_VECTOR_SEARCH_ENABLED", "true").lower() in ("true", "1", "yes", "on")
 STRICT_GRAPH = get_config("AGY_MEMORY_STRICT_GRAPH", "false").lower() in ("true", "1", "yes", "on")
 
+
+def _bounded_float(name, default, low, high):
+    """Finite float in [low, high], or default when missing/invalid."""
+    raw = get_config(name, str(default))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if not (low <= value <= high):
+        return float(default)
+    return value
+
+
+VECTOR_MAX_COSINE_DISTANCE = _bounded_float("AGY_VECTOR_MAX_COSINE_DISTANCE", 0.65, 0.01, 2.0)
+
 # --- Binary Paths ---
 AGY_BIN = (
     get_config("AGY_BIN")
@@ -93,7 +108,7 @@ if not _JEV_KEY:
     # Key lives with the agy hook credentials; same secret, no new contract.
     _JEV_KEY = _load_env_file(Path.home() / ".config" / "agy" / "sage.env").get("AGY_JEV_API_KEY", "")
 JEV_GATE_API_KEY = _JEV_KEY
-JEV_GATE_ENABLED = get_config("AGY_MEMORY_JEV_GATE", "true").lower() in ("true", "1", "yes", "on")
+JEV_GATE_ENABLED = get_config("AGY_MEMORY_JEV_GATE", "false").lower() in ("true", "1", "yes", "on")
 JEV_GATE_URL = get_config("AGY_JEV_GATE_URL", "https://ai-gateway.vercel.sh/v4/ai/evaluation-model")
 JEV_GATE_MODEL_ID = get_config("AGY_JEV_GATE_MODEL_ID", "typesafe-ai/jev")
 

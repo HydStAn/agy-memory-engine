@@ -19,6 +19,7 @@ from schema import (
     compute_model_fingerprint,
     get_db_generation,
     HAS_SQLITE_VEC,
+    VECTOR_REPR_VERSION,
 )
 from embedder import build_text_repr, embed_text
 
@@ -44,7 +45,7 @@ def get_active_model_fingerprint(conn=None) -> str:
                 return row[0]
         except Exception:
             pass
-    return compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, "v1")
+    return compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION)
 
 
 def build_canonical_text(conn, entity_type: str, entity_id: str) -> Tuple[Optional[str], Optional[str]]:

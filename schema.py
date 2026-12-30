@@ -28,7 +28,8 @@ PROTECTED_CATEGORIES = frozenset({
 })
 
 _SCHEMA_IDENTITIES = {}
-SCHEMA_VERSION = 212
+SCHEMA_VERSION = 213
+VECTOR_REPR_VERSION = "v2_cosine"
 
 _SCHEMA_INITIALIZED = set()  # Track which DB paths have been initialized this process
 
@@ -219,19 +220,19 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"""
                 CREATE VIRTUAL TABLE IF NOT EXISTS vec_memories USING vec0(
                     id TEXT PRIMARY KEY,
-                    embedding float[{EMBEDDING_DIM}]
+                    embedding float[{EMBEDDING_DIM}] distance_metric=cosine
                 );
             """)
             conn.execute(f"""
                 CREATE VIRTUAL TABLE IF NOT EXISTS vec_episodes USING vec0(
                     id TEXT PRIMARY KEY,
-                    embedding float[{EMBEDDING_DIM}]
+                    embedding float[{EMBEDDING_DIM}] distance_metric=cosine
                 );
             """)
             conn.execute(f"""
                 CREATE VIRTUAL TABLE IF NOT EXISTS vec_learnings USING vec0(
                     id TEXT PRIMARY KEY,
-                    embedding float[{EMBEDDING_DIM}]
+                    embedding float[{EMBEDDING_DIM}] distance_metric=cosine
                 );
             """)
         except Exception:
@@ -281,18 +282,19 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_vector_index_jobs_claim ON vector_index_jobs(status, next_attempt_at);
     """)
-    default_fp = compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, "v1")
+    default_fp = compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION)
     conn.execute("""
         INSERT OR IGNORE INTO vector_index_config (id, model_name, dimension, repr_version, fingerprint)
-        VALUES (1, ?, ?, 'v1', ?);
-    """, (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, default_fp))
+        VALUES (1, ?, ?, ?, ?);
+    """, (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION, default_fp))
 
 
-def compute_model_fingerprint(model_name: str = None, dim: int = None, repr_version: str = "v1") -> str:
+def compute_model_fingerprint(model_name: str = None, dim: int = None, repr_version: str = None) -> str:
     """Compute deterministic fingerprint for active embedding model and text representation contract."""
     m = model_name or EMBEDDING_MODEL_NAME
     d = dim or EMBEDDING_DIM
-    raw = f"{m}:{d}:{repr_version}".encode("utf-8")
+    rv = repr_version or VECTOR_REPR_VERSION
+    raw = f"{m}:{d}:{rv}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -323,6 +325,7 @@ def bump_db_generation(conn: sqlite3.Connection) -> str:
 
 def _upgrade_schema(conn):
     """Versioned, transactional migration to rowid mirrors, durable receipts, and vector outbox."""
+    old_version = conn.execute("PRAGMA user_version").fetchone()[0]
     conn.execute("CREATE TABLE IF NOT EXISTS batch_receipts (batch_id TEXT PRIMARY KEY, result_json TEXT NOT NULL, committed_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS entity_revisions (entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(entity_type, entity_id))")
     conn.execute("CREATE TABLE IF NOT EXISTS meta_generation (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -370,11 +373,27 @@ def _upgrade_schema(conn):
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_vector_index_jobs_claim ON vector_index_jobs(status, next_attempt_at)")
 
-    default_fp = compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, "v1")
+    default_fp = compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION)
     conn.execute("""
         INSERT OR IGNORE INTO vector_index_config (id, model_name, dimension, repr_version, fingerprint)
-        VALUES (1, ?, ?, 'v1', ?)
-    """, (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, default_fp))
+        VALUES (1, ?, ?, ?, ?)
+    """, (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION, default_fp))
+
+    if old_version < 213:
+        if HAS_SQLITE_VEC and VECTOR_SEARCH_ENABLED:
+            for vec_table in ("vec_memories", "vec_episodes", "vec_learnings"):
+                conn.execute(f"DROP TABLE IF EXISTS {vec_table}")
+                conn.execute(f"""
+                    CREATE VIRTUAL TABLE {vec_table} USING vec0(
+                        id TEXT PRIMARY KEY,
+                        embedding float[{EMBEDDING_DIM}] distance_metric=cosine
+                    )
+                """)
+        conn.execute("""
+            INSERT OR REPLACE INTO vector_index_config (id, model_name, dimension, repr_version, fingerprint, updated_at)
+            VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        """, (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION, default_fp))
+        conn.execute("DELETE FROM vector_index_state")
 
     # Drop legacy triggers that cascade delete directly on virtual tables (causes crashes if sqlite-vec is absent)
     for table in ('memories', 'episodes', 'learnings'):
@@ -454,14 +473,73 @@ def _upgrade_schema(conn):
             END;
         """)
 
-        # Seed initial pending jobs for legacy rows
-        conn.execute(f"""
-            INSERT OR IGNORE INTO vector_index_jobs (entity_type, entity_id, op, desired_revision, status, attempts, next_attempt_at)
-            SELECT '{table}', id, 'upsert', COALESCE((SELECT revision FROM entity_revisions WHERE entity_type='{table}' AND entity_id={table}.id), 1), 'pending', 0, CURRENT_TIMESTAMP
-            FROM {table}
-        """)
+        # Seed initial pending jobs for legacy rows (force re-queue on v213 cosine migration)
+        if old_version < 213:
+            conn.execute(f"""
+                INSERT INTO vector_index_jobs (entity_type, entity_id, op, desired_revision, status, attempts, next_attempt_at, lease_token, lease_expires_at, updated_at)
+                SELECT '{table}', id, 'upsert', COALESCE((SELECT revision FROM entity_revisions WHERE entity_type='{table}' AND entity_id={table}.id), 1), 'pending', 0, CURRENT_TIMESTAMP, NULL, NULL, CURRENT_TIMESTAMP
+                FROM {table}
+                WHERE 1=1
+                ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+                    op='upsert',
+                    desired_revision=excluded.desired_revision,
+                    status='pending',
+                    attempts=0,
+                    lease_token=NULL,
+                    lease_expires_at=NULL,
+                    next_attempt_at=CURRENT_TIMESTAMP,
+                    updated_at=CURRENT_TIMESTAMP
+            """)
+        else:
+            conn.execute(f"""
+                INSERT OR IGNORE INTO vector_index_jobs (entity_type, entity_id, op, desired_revision, status, attempts, next_attempt_at)
+                SELECT '{table}', id, 'upsert', COALESCE((SELECT revision FROM entity_revisions WHERE entity_type='{table}' AND entity_id={table}.id), 1), 'pending', 0, CURRENT_TIMESTAMP
+                FROM {table}
+            """)
 
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def _reconcile_vector_model_config(conn: sqlite3.Connection) -> bool:
+    """Rebuild vec_* tables and re-queue jobs when active model, dim, or repr_version changed."""
+    expected_fp = compute_model_fingerprint(EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION)
+    row = conn.execute(
+        "SELECT model_name, dimension, repr_version, fingerprint FROM vector_index_config WHERE id = 1"
+    ).fetchone()
+    if row and tuple(row) == (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION, expected_fp):
+        return False
+
+    if HAS_SQLITE_VEC and VECTOR_SEARCH_ENABLED:
+        for vec_table in ("vec_memories", "vec_episodes", "vec_learnings"):
+            conn.execute(f"DROP TABLE IF EXISTS {vec_table}")
+            conn.execute(f"""
+                CREATE VIRTUAL TABLE {vec_table} USING vec0(
+                    id TEXT PRIMARY KEY,
+                    embedding float[{EMBEDDING_DIM}] distance_metric=cosine
+                )
+            """)
+    conn.execute("""
+        INSERT OR REPLACE INTO vector_index_config (id, model_name, dimension, repr_version, fingerprint, updated_at)
+        VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    """, (EMBEDDING_MODEL_NAME, EMBEDDING_DIM, VECTOR_REPR_VERSION, expected_fp))
+    conn.execute("DELETE FROM vector_index_state")
+    for table in ("memories", "episodes", "learnings"):
+        conn.execute(f"""
+            INSERT INTO vector_index_jobs (entity_type, entity_id, op, desired_revision, status, attempts, next_attempt_at, lease_token, lease_expires_at, updated_at)
+            SELECT '{table}', id, 'upsert', COALESCE((SELECT revision FROM entity_revisions WHERE entity_type='{table}' AND entity_id={table}.id), 1), 'pending', 0, CURRENT_TIMESTAMP, NULL, NULL, CURRENT_TIMESTAMP
+            FROM {table}
+            WHERE 1=1
+            ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+                op='upsert',
+                desired_revision=excluded.desired_revision,
+                status='pending',
+                attempts=0,
+                lease_token=NULL,
+                lease_expires_at=NULL,
+                next_attempt_at=CURRENT_TIMESTAMP,
+                updated_at=CURRENT_TIMESTAMP
+        """)
+    return True
 
 
 @contextmanager
@@ -535,6 +613,7 @@ def db_session(db_path: str = None):
                 _init_schema(conn)
                 if version < SCHEMA_VERSION:
                     _upgrade_schema(conn)
+                _reconcile_vector_model_config(conn)
             _SCHEMA_INITIALIZED.add(path)
             _SCHEMA_IDENTITIES[path] = identity
         yield conn

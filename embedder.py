@@ -11,6 +11,7 @@ from config import EMBEDDING_MODEL_NAME, VECTOR_SEARCH_ENABLED
 from schema import HAS_SQLITE_VEC
 
 _EMBEDDER_INSTANCE = None
+_JINA_DE_INT8_ALIAS = "jinaai/jina-embeddings-v2-base-de-int8"
 
 
 def get_embedder():
@@ -25,7 +26,26 @@ def get_embedder():
             import warnings
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                _EMBEDDER_INSTANCE = TextEmbedding(model_name=EMBEDDING_MODEL_NAME)
+                # FastEmbed's default jina-v2-base-de points at onnx/model_fp16.onnx,
+                # which overflows to NaN on ARM64 CPUExecutionProvider. Use its official
+                # INT8 quantized ONNX weights (154 MB, unit-norm finite output).
+                if EMBEDDING_MODEL_NAME in ("jinaai/jina-embeddings-v2-base-de", _JINA_DE_INT8_ALIAS):
+                    from fastembed.common.model_description import ModelSource, PoolingType
+                    try:
+                        TextEmbedding.add_custom_model(
+                            model=_JINA_DE_INT8_ALIAS,
+                            pooling=PoolingType.MEAN,
+                            normalization=True,
+                            sources=ModelSource(hf="jinaai/jina-embeddings-v2-base-de"),
+                            dim=768,
+                            model_file="onnx/model_quantized.onnx",
+                            size_in_gb=0.16,
+                        )
+                    except ValueError:
+                        pass
+                    _EMBEDDER_INSTANCE = TextEmbedding(model_name=_JINA_DE_INT8_ALIAS)
+                else:
+                    _EMBEDDER_INSTANCE = TextEmbedding(model_name=EMBEDDING_MODEL_NAME)
         except Exception as e:
             sys.stderr.write(f"[WARN] Failed to initialize TextEmbedding ({EMBEDDING_MODEL_NAME}): {e}\n")
             _EMBEDDER_INSTANCE = False
@@ -86,15 +106,33 @@ def build_text_repr(item_type: str, item_data: dict) -> str:
     return ""
 
 
+def _l2_normalize(vec: np.ndarray) -> np.ndarray:
+    """Return L2-normalized float32 vector (unit norm when norm > 1e-12)."""
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm > 1e-12:
+        return (arr / norm).astype(np.float32)
+    return arr
+
+
 def embed_texts(texts: List[str]) -> Optional[List[np.ndarray]]:
-    """Compute dense 384-dim embeddings for a list of texts."""
+    """Compute dense L2-normalized embeddings (dimension set by EMBEDDING_DIM) for a list of texts."""
     model = get_embedder()
     if model is None or not texts:
         return None
     try:
         cleaned = [t.strip() if t and t.strip() else "empty" for t in texts]
         embeddings = list(model.embed(cleaned))
-        return [np.array(e, dtype=np.float32) for e in embeddings]
+        result = []
+        for e in embeddings:
+            arr = np.asarray(e, dtype=np.float32)
+            if not np.isfinite(arr).all():
+                sys.stderr.write(
+                    f"[WARN] Non-finite embedding (NaN/Inf) produced by {EMBEDDING_MODEL_NAME}; rejecting batch.\n"
+                )
+                return None
+            result.append(_l2_normalize(arr))
+        return result
     except Exception as e:
         sys.stderr.write(f"[WARN] Embedding generation failed: {e}\n")
         return None
@@ -110,7 +148,7 @@ def _cached_embed_text(text: str) -> Optional[bytes]:
 
 
 def embed_text(text: str) -> Optional[np.ndarray]:
-    """Compute dense 384-dim embedding for a single text, utilizing an LRU cache."""
+    """Compute dense L2-normalized embedding for a single text, utilizing an LRU cache."""
     raw_bytes = _cached_embed_text(text)
     if raw_bytes is not None:
         return np.frombuffer(raw_bytes, dtype=np.float32)
@@ -182,11 +220,19 @@ def delete_vector(conn, table: str, item_id: str) -> bool:
         return False
 
 
-def reciprocal_rank_fusion(fts_results: list, vec_results: list, k: int = 60, limit: int = 5) -> list:
+def reciprocal_rank_fusion(
+    fts_results: list,
+    vec_results: list,
+    k: int = 60,
+    limit: int = 5,
+    fts_weight: float = 1.0,
+    vec_weight: float = 1.0,
+    status_weights: Optional[dict] = None,
+) -> list:
     """
     Combine FTS BM25 results and Vector Cosine Similarity results using Reciprocal Rank Fusion (RRF).
-    
-    RRF Score: sum(1 / (k + rank))
+
+    RRF Score: sum(weight / (k + rank)), optionally multiplied by status_weights[item["status"]].
     Each input list is a list of dicts with at least 'id'.
     Returns merged and deduplicated list sorted by highest RRF score.
     """
@@ -197,7 +243,7 @@ def reciprocal_rank_fusion(fts_results: list, vec_results: list, k: int = 60, li
         iid = item.get("id")
         if not iid:
             continue
-        scores[iid] = scores.get(iid, 0.0) + (1.0 / (k + rank))
+        scores[iid] = scores.get(iid, 0.0) + (fts_weight / (k + rank))
         if iid not in item_map:
             item_map[iid] = item
 
@@ -205,9 +251,16 @@ def reciprocal_rank_fusion(fts_results: list, vec_results: list, k: int = 60, li
         iid = item.get("id")
         if not iid:
             continue
-        scores[iid] = scores.get(iid, 0.0) + (1.0 / (k + rank))
+        scores[iid] = scores.get(iid, 0.0) + (vec_weight / (k + rank))
         if iid not in item_map:
             item_map[iid] = item
+
+    if status_weights:
+        default_w = status_weights.get("_default", 1.0)
+        for iid in list(scores.keys()):
+            item = item_map[iid]
+            mult = status_weights.get(item.get("status"), default_w)
+            scores[iid] *= mult
 
     sorted_ids = sorted(scores.keys(), key=lambda x: scores[x], reverse=True)
     return [item_map[iid] for iid in sorted_ids[:limit]]

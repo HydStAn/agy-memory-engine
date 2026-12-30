@@ -77,6 +77,7 @@ def get_profile(user: str) -> dict:
 
 from schema import db_session
 from config import VECTOR_SEARCH_ENABLED
+from retrieval import hybrid_retrieve
 from agy_memory import (
     extract_multilingual_tokens,
     get_all_vocabulary,
@@ -3099,142 +3100,35 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
         prof = get_profile(user)
         try:
             with db_session(prof["db_path"]) as conn:
-                cursor = conn.cursor()
-                vocab = get_all_vocabulary(cursor)
-                words = extract_multilingual_tokens(q, vocab)
-                if not words:
-                    self._send_json({"facts": [], "episodes": [], "learnings": [], "tokens": []})
-                    return
+                retrieved = hybrid_retrieve(
+                    conn,
+                    q,
+                    limit_facts=10,
+                    limit_episodes=10,
+                    limit_learnings=10,
+                    include_preferences=False,
+                    exclude_preference_facts=False,
+                    use_vectors=True,
+                    include_graph_links=False,
+                    apply_jev_gate=False,
+                )
 
-                # --- Lexical Search (FTS5) ---
-                fts_facts = []
-                fts_episodes = []
-                fts_learnings = []
-                if words:
-                    fts_terms = [f'"{w}"*' if len(w) >= 4 else f'"{w}"' for w in words]
-                    fts_query = " OR ".join(fts_terms)
-
-                    # Query Facts
-                    cursor.execute("""
-                        SELECT m.id, m.category, m.fact 
-                        FROM memories m
-                        JOIN memories_fts f ON m.id = f.id
-                        WHERE memories_fts MATCH ?
-                        ORDER BY f.rank LIMIT 10;
-                    """, (fts_query,))
-                    fts_facts = [{"id": r[0], "category": r[1], "fact": r[2]} for r in cursor.fetchall()]
-
-                    # Query Episodes
-                    cursor.execute("""
-                        SELECT e.id, e.topic, e.title, e.period, e.status, e.narrative 
-                        FROM episodes e
-                        JOIN episodes_fts f ON e.id = f.id
-                        WHERE episodes_fts MATCH ?
-                        ORDER BY f.rank LIMIT 10;
-                    """, (fts_query,))
-                    fts_episodes = [{"id": r[0], "topic": r[1], "title": r[2], "period": r[3], "status": r[4], "narrative": r[5]} for r in cursor.fetchall()]
-
-                    # Query Learnings
-                    cursor.execute("""
-                        SELECT l.id, l.category, l.insight 
-                        FROM learnings l
-                        JOIN learnings_fts f ON l.id = f.id
-                        WHERE learnings_fts MATCH ?
-                        ORDER BY f.rank LIMIT 10;
-                    """, (fts_query,))
-                    fts_learnings = [{"id": r[0], "category": r[1], "insight": r[2]} for r in cursor.fetchall()]
-
-                # --- Semantic Vector Search with Freshness Pre-filtering ---
-                vec_facts = []
-                vec_episodes = []
-                vec_learnings = []
-                if HAS_DASHBOARD_EMBEDDER and VECTOR_SEARCH_ENABLED and embed_text:
-                    q_emb = embed_text(q)
-                    if q_emb is not None:
-                        cur_gen = get_db_generation(conn) if get_db_generation else ""
-                        active_fp = get_active_model_fingerprint(conn) if get_active_model_fingerprint else ""
-
-                        try:
-                            cursor.execute("""
-                                WITH eligible AS (
-                                    SELECT s.entity_id
-                                    FROM vector_index_state s
-                                    JOIN memories m ON m.id = s.entity_id
-                                    JOIN entity_revisions r ON r.entity_type = 'memories' AND r.entity_id = s.entity_id
-                                    WHERE s.entity_type = 'memories'
-                                      AND s.indexed_revision = r.revision
-                                      AND s.generation = ?
-                                      AND s.model_fingerprint = ?
-                                )
-                                SELECT m.id, m.category, m.fact
-                                FROM vec_memories v
-                                JOIN memories m ON m.id = v.id
-                                WHERE v.embedding MATCH ? AND k = 10 AND v.id IN eligible
-                                ORDER BY v.distance ASC
-                            """, (cur_gen, active_fp, q_emb))
-                            vec_facts = [{"id": r[0], "category": r[1], "fact": r[2]} for r in cursor.fetchall()]
-                        except Exception as e:
-                            if log_vec_query_failure:
-                                log_vec_query_failure("vec_memories", e)
-
-                        try:
-                            cursor.execute("""
-                                WITH eligible AS (
-                                    SELECT s.entity_id
-                                    FROM vector_index_state s
-                                    JOIN episodes e ON e.id = s.entity_id
-                                    JOIN entity_revisions r ON r.entity_type = 'episodes' AND r.entity_id = s.entity_id
-                                    WHERE s.entity_type = 'episodes'
-                                      AND s.indexed_revision = r.revision
-                                      AND s.generation = ?
-                                      AND s.model_fingerprint = ?
-                                )
-                                SELECT e.id, e.topic, e.title, e.period, e.status, e.narrative
-                                FROM vec_episodes v
-                                JOIN episodes e ON e.id = v.id
-                                WHERE v.embedding MATCH ? AND k = 10 AND v.id IN eligible
-                                ORDER BY v.distance ASC
-                            """, (cur_gen, active_fp, q_emb))
-                            vec_episodes = [{"id": r[0], "topic": r[1], "title": r[2], "period": r[3], "status": r[4], "narrative": r[5]} for r in cursor.fetchall()]
-                        except Exception as e:
-                            if log_vec_query_failure:
-                                log_vec_query_failure("vec_episodes", e)
-
-                        try:
-                            cursor.execute("""
-                                WITH eligible AS (
-                                    SELECT s.entity_id
-                                    FROM vector_index_state s
-                                    JOIN learnings l ON l.id = s.entity_id
-                                    JOIN entity_revisions r ON r.entity_type = 'learnings' AND r.entity_id = s.entity_id
-                                    WHERE s.entity_type = 'learnings'
-                                      AND s.indexed_revision = r.revision
-                                      AND s.generation = ?
-                                      AND s.model_fingerprint = ?
-                                )
-                                SELECT l.id, l.category, l.insight
-                                FROM vec_learnings v
-                                JOIN learnings l ON l.id = v.id
-                                WHERE v.embedding MATCH ? AND k = 10 AND v.id IN eligible
-                                ORDER BY v.distance ASC
-                            """, (cur_gen, active_fp, q_emb))
-                            vec_learnings = [{"id": r[0], "category": r[1], "insight": r[2]} for r in cursor.fetchall()]
-                        except Exception as e:
-                            if log_vec_query_failure:
-                                log_vec_query_failure("vec_learnings", e)
-
-                # --- Reciprocal Rank Fusion ---
-                if HAS_DASHBOARD_EMBEDDER and reciprocal_rank_fusion:
-                    facts = reciprocal_rank_fusion(fts_facts, vec_facts, limit=10)
-                    episodes = reciprocal_rank_fusion(fts_episodes, vec_episodes, limit=10)
-                    learnings = reciprocal_rank_fusion(fts_learnings, vec_learnings, limit=10)
-                else:
-                    facts = fts_facts[:10]
-                    episodes = fts_episodes[:10]
-                    learnings = fts_learnings[:10]
+                facts = [{"id": r["id"], "category": r["category"], "fact": r["fact"]} for r in retrieved["facts"]]
+                episodes = [
+                    {
+                        "id": r["id"],
+                        "topic": r["topic"],
+                        "title": r["title"],
+                        "period": r["period"],
+                        "status": r["status"],
+                        "narrative": r["narrative"],
+                    }
+                    for r in retrieved["episodes"]
+                ]
+                learnings = [{"id": r["id"], "category": r["category"], "insight": r["insight"]} for r in retrieved["learnings"]]
 
                 self._send_json({
-                    "tokens": words,
+                    "tokens": retrieved["tokens"],
                     "facts": facts,
                     "episodes": episodes,
                     "learnings": learnings

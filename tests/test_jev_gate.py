@@ -194,8 +194,13 @@ class JevGateConfigTests(unittest.TestCase):
             capture_output=True, text=True, env=env, cwd=str(Path(__file__).resolve().parent.parent))
         return proc
 
+    def test_default_disabled(self):
+        proc = self.import_config({})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.split()[0], "False")
+
     def test_valid_values_enable(self):
-        proc = self.import_config({"AGY_MEMORY_JEV_GATE_FLOOR": "0.8", "AGY_MEMORY_JEV_GATE_TIMEOUT": "9"})
+        proc = self.import_config({"AGY_MEMORY_JEV_GATE": "true", "AGY_MEMORY_JEV_GATE_FLOOR": "0.8", "AGY_MEMORY_JEV_GATE_TIMEOUT": "9"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.split()[:2], ["True", "0.8"])
 
