@@ -204,8 +204,9 @@ class TestDashboardHttpServer(unittest.TestCase):
         cls.token = "test-secret-token-xyz-98765"
         os.environ["AGY_MEMORY_DASHBOARD_TOKEN"] = cls.token
 
-        # Bind to 127.0.0.1 on ephemeral port 0
+        # Bind to 127.0.0.1 on ephemeral port 0 and isolate from host .env Tailscale opt-in
         cls.server = HTTPServer(("127.0.0.1", 0), MemoryDashboardHandler)
+        cls.server.allowed_tailscale_logins = frozenset()
         cls.port = cls.server.server_port
         cls.base_url = f"http://127.0.0.1:{cls.port}"
 
@@ -312,7 +313,7 @@ class TestDashboardHttpServer(unittest.TestCase):
         local_origin = f"http://127.0.0.1:{self.port}"
         status, headers, _ = self._get(
             "/api/stats",
-            headers={"Origin": local_origin}
+            headers={"Origin": local_origin, "X-Dashboard-Token": self.token}
         )
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Access-Control-Allow-Origin"), local_origin)
@@ -340,7 +341,7 @@ class TestDashboardHttpServer(unittest.TestCase):
             self.server.allowed_hosts = ["my-mac.ts.net"]
             self.server.allow_private = True
 
-            # Configured allowed host accepted (reaches auth check, returns 401 instead of 403)
+            # Configured allowed host accepted (reaches token auth check, returns 401 instead of 403)
             status, _, _ = self._get("/", headers={"Host": f"my-mac.ts.net:{self.port}"})
             self.assertEqual(status, 401)
 
@@ -368,22 +369,97 @@ class TestDashboardHttpServer(unittest.TestCase):
         self.assertIn('\\u003c/script>', body)
 
     def test_unauthenticated_get_does_not_disclose_token(self):
-        """BR02: Unauthenticated GET / must return 401 and never disclose secret token."""
+        """BR02: Unauthenticated GET / in default token-only mode must return 401 and never disclose secret token."""
         status, _, body = self._get("/")
         self.assertEqual(status, 401)
         self.assertNotIn(self.token, body)
         self.assertNotIn("const DASHBOARD_TOKEN =", body)
 
     def test_browser_token_usability(self):
-        """F08 / BR02: Authenticated GET / serves HTML with embedded token and fetch POST calls supply token."""
-        status, _, html = self._get(f"/?token={self.token}")
+        """F08 / BR02: Authenticated GET /?token=... sets cookie and embeds token for read & write API calls."""
+        status, headers, html = self._get(f"/?token={self.token}")
         self.assertEqual(status, 200)
+        self.assertIn("dashboard_token=", headers.get("Set-Cookie", ""))
         # Token must be embedded for authenticated dashboard browser scripts
         self.assertIn(f'const DASHBOARD_TOKEN = "{self.token}";', html)
         self.assertNotIn("{{DASHBOARD_TOKEN}}", html)
 
-        # Mutating endpoints in script must pass 'X-Dashboard-Token': DASHBOARD_TOKEN
+        # Mutating and read API endpoints in script must pass 'X-Dashboard-Token': DASHBOARD_TOKEN
         self.assertIn("'X-Dashboard-Token': DASHBOARD_TOKEN", html)
+        self.assertIn("fetch('/api/stats?user='", html)
+        self.assertIn("fetch('/api/search?q='", html)
+        self.assertGreaterEqual(html.count("'X-Dashboard-Token': DASHBOARD_TOKEN"), 8)
+
+    def test_read_api_requires_token_in_default_mode(self):
+        """Read API endpoints require token auth even when Tailscale opt-in is disabled."""
+        status, _, _ = self._get("/api/stats")
+        self.assertEqual(status, 401)
+
+        status, _, _ = self._get("/api/search?q=test")
+        self.assertEqual(status, 401)
+
+        status, _, _ = self._get("/api/stats", headers={"X-Dashboard-Token": self.token})
+        self.assertEqual(status, 200)
+
+        status, _, _ = self._get("/api/search?q=test", headers={"X-Dashboard-Token": self.token})
+        self.assertEqual(status, 200)
+
+    def test_tailscale_opt_in_enforced_when_configured(self):
+        """When allowed_tailscale_logins is configured, enforce fail-closed header check while keeping API token CSRF protection."""
+        self.server.allowed_tailscale_logins = frozenset({"alice@example.com"})
+        try:
+            # Missing Tailscale header -> 403, no token disclosure
+            status, _, body = self._get("/")
+            self.assertEqual(status, 403)
+            self.assertNotIn(self.token, body)
+            self.assertNotIn("const DASHBOARD_TOKEN =", body)
+
+            # Unauthorized Tailscale header -> 403, no token disclosure
+            status, _, body = self._get("/", headers={"Tailscale-User-Login": "bob@example.com"})
+            self.assertEqual(status, 403)
+            self.assertNotIn(self.token, body)
+            self.assertNotIn("const DASHBOARD_TOKEN =", body)
+
+            # Valid token cannot bypass missing or unauthorized Tailscale header
+            status, _, _ = self._get("/api/stats", headers={"X-Dashboard-Token": self.token})
+            self.assertEqual(status, 403)
+
+            status, _, _ = self._post(
+                "/api/force-worker",
+                headers={
+                    "Tailscale-User-Login": "bob@example.com",
+                    "X-Dashboard-Token": self.token,
+                },
+            )
+            self.assertEqual(status, 403)
+
+            # Authorized Tailscale header loads GET / without ?token= and sets HttpOnly cookie
+            status, headers, html = self._get("/", headers={"Tailscale-User-Login": "alice@example.com"})
+            self.assertEqual(status, 200)
+            self.assertIn("dashboard_token=", headers.get("Set-Cookie", ""))
+            self.assertIn(f'const DASHBOARD_TOKEN = "{self.token}";', html)
+
+            # API endpoints still enforce token/cookie for CSRF protection
+            status, _, _ = self._get("/api/stats", headers={"Tailscale-User-Login": "alice@example.com"})
+            self.assertEqual(status, 401)
+
+            status, _, _ = self._get("/api/search?q=test", headers={"Tailscale-User-Login": "alice@example.com"})
+            self.assertEqual(status, 401)
+
+            status, _, _ = self._post("/api/force-worker", headers={"Tailscale-User-Login": "alice@example.com"})
+            self.assertEqual(status, 401)
+
+            # Authorized Tailscale header + valid token succeeds on read API
+            status, _, _ = self._get(
+                "/api/stats",
+                headers={
+                    "Tailscale-User-Login": "alice@example.com",
+                    "X-Dashboard-Token": self.token,
+                },
+            )
+            self.assertEqual(status, 200)
+        finally:
+            self.server.allowed_tailscale_logins = frozenset()
 
 
 class TestDashboardXssEscaping(unittest.TestCase):

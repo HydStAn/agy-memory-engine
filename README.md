@@ -1,4 +1,4 @@
-# AGY Memory Engine (v2.8.0)
+# AGY Memory Engine (v2.9.0)
 
 > Security & Runtime Hardening: see [runtime setup and audit coverage](docs/HARDENING.md). Automatic extraction uses a tool-free inference path (`AGY_MEMORY_INFERENCE_URL` or native `agy` CLI) and never launches an unrestricted agent. Failed extraction retains pending turns. Schema upgrades run on first engine access; restart all clients together for rollout.
 
@@ -326,6 +326,8 @@ AGY_MEMORY_DASHBOARD_TOKEN=your_secure_dashboard_token_here
 # Remote access (VPN, Tailscale, LAN): specify allowed hostnames and private networks
 AGY_MEMORY_DASHBOARD_ALLOWED_HOSTS=my-node.ts.net,*.ts.net
 AGY_MEMORY_DASHBOARD_ALLOW_PRIVATE_NETWORKS=true
+# Optional: Tailscale-User-Login allowlist when served behind `tailscale serve` (leave empty for token-only auth)
+AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS=
 
 # Optional: trusted OpenAI-compatible chat-completions URL for tool-free HTTP extraction.
 # If unset (default), the engine gracefully falls back to native Antigravity CLI (agy --print).
@@ -388,12 +390,14 @@ The dashboard is protected by authentication tokens for all viewing and mutation
    Append `?token=<your_token>` to the URL on your first visit:
    ```text
    http://localhost:8085/?token=your_secure_dashboard_token_here
-   # Or over Tailscale:
+   # Or over Tailscale (token-only mode):
    https://<your-tailscale-node>.ts.net:8085/?token=your_secure_dashboard_token_here
    ```
-   The token is saved in browser `localStorage`, so subsequent reloads and visits do not require re-entering it.
+   Authenticating on `GET /?token=<token>` sets an `HttpOnly; SameSite=Strict` cookie (`dashboard_token`) and embeds the token in the page for same-origin API requests, so subsequent reloads and visits do not require re-entering it.
 4. **API Requests**:  
-   Pass the header `Authorization: Bearer <your_token>`.
+   All API endpoints (`GET /api/stats`, `GET /api/search`, and all `POST /api/*`) accept `X-Dashboard-Token: <token>`, `Authorization: Bearer <token>`, `?token=<token>`, or the `dashboard_token` cookie.
+5. **Optional Tailscale Identity Auth (`tailscale serve`)**:  
+   Set `AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS=alice@example.com` (comma-separated) in `.env` when serving the dashboard behind `tailscale serve`. Leaving it empty (default) keeps standard token-only authentication enabled for non-Tailscale users. When configured, `Tailscale-User-Login` is enforced fail-closed (`403 Forbidden` otherwise) and allows opening `GET /` without `?token=` in the URL, while all `/api/*` endpoints continue requiring the token/cookie for CSRF protection.
 
 ### Starting the Dashboard
 
@@ -449,12 +453,26 @@ Registers the transcript collector on every agent turn stop:
 
 ```bash
 python3 -m unittest discover tests/ -v
-# Ran 263 tests (OK)
+# Ran 265 tests (OK)
 ```
 
 ---
 
 ## 🚀 Release Notes
+
+### v2.9.0 (2027-01-01)
+- **Opt-In Tailscale Identity Auth (`AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS`)**:
+  - Added optional comma-separated `Tailscale-User-Login` allowlisting in `config.py` and `dashboard.py` (with `ALLOWED_TAILSCALE_LOGINS` fallback), empty/disabled by default so non-Tailscale deployments keep standard token-only authentication unchanged.
+  - When configured behind `tailscale serve`, requests without an allowlisted `Tailscale-User-Login` header fail closed with `403 Forbidden` (without disclosing the dashboard token). Authorized users can open `GET /` without `?token=` in the URL; the page sets the `HttpOnly; SameSite=Strict` `dashboard_token` cookie and preserves token/cookie CSRF protection on all `/api/*` endpoints.
+- **Dashboard Read API Auth Hardening (`GET /api/stats`, `GET /api/search`)**:
+  - Both read API endpoints now enforce `_verify_auth()` (`401 Unauthorized` without a valid token/cookie).
+  - Updated the dashboard frontend `fetch()` calls for `/api/stats` and `/api/search` to send `'X-Dashboard-Token': DASHBOARD_TOKEN` explicitly.
+- **Breaking Changes & Required Upgrade Actions**:
+  - **Custom scripts / health checks calling `GET /api/stats` or `GET /api/search` directly without a token** will now receive `401 Unauthorized`. **Action:** pass `X-Dashboard-Token: <token>`, `Authorization: Bearer <token>`, or `?token=<token>`.
+  - **Browser users without Tailscale:** no action required (`/?token=<token>` continues to work as before).
+  - **Tailscale Serve users (optional):** add `AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS=<your-tailscale-login>` to `.env` and restart `agy-memory-dashboard.service` for token-free dashboard URLs.
+- **Test Isolation & Verification**:
+  - Isolated `AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS` / `ALLOWED_TAILSCALE_LOGINS` in `tests/_test_environment.py` and added opt-in Tailscale & read-API auth tests in `tests/test_dashboard_hook_hardening.py`; full suite at **265/265 passing**.
 
 ### v2.8.0 (2026-12-30)
 - **Unified Hybrid Retrieval Core (`retrieval.py`)**:

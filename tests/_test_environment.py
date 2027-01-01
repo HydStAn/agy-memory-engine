@@ -13,6 +13,8 @@ _values = {
     'AGY_MEMORY_DASHBOARD_HOST': '127.0.0.1',
     'AGY_MEMORY_DASHBOARD_ALLOW_PRIVATE_NETWORKS': '',
     'AGY_MEMORY_DASHBOARD_ALLOWED_HOSTS': '',
+    'AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS': '',
+    'ALLOWED_TAILSCALE_LOGINS': '',
     'AGY_MEMORY_STRICT_GRAPH': 'true',
 }
 _original = {key: os.environ.get(key) for key in _values}
@@ -26,6 +28,7 @@ import config
 config._FILE_VARS.clear()
 config.DASHBOARD_ALLOW_PRIVATE_NETWORKS = None
 config.DASHBOARD_ALLOWED_HOSTS = []
+config.DASHBOARD_ALLOWED_TAILSCALE_LOGINS = frozenset()
 config.STRICT_GRAPH = True
 
 def _cleanup():

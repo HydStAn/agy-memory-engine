@@ -162,6 +162,15 @@ elif _raw_allow_private in ("false", "0", "no", "off"):
 else:
     DASHBOARD_ALLOW_PRIVATE_NETWORKS = None
 DASHBOARD_TOKEN = get_config("AGY_MEMORY_DASHBOARD_TOKEN", "")
+_raw_tailscale_logins = (
+    get_config("AGY_MEMORY_DASHBOARD_ALLOWED_TAILSCALE_LOGINS", "")
+    or get_config("ALLOWED_TAILSCALE_LOGINS", "")
+)
+DASHBOARD_ALLOWED_TAILSCALE_LOGINS = frozenset(
+    login.strip().lower()
+    for login in _raw_tailscale_logins.split(",")
+    if login.strip()
+)
 DASHBOARD_TOKEN_PATH = os.path.expanduser(
     get_config("AGY_MEMORY_DASHBOARD_TOKEN_PATH", str(Path.home() / ".gemini" / "dashboard.token"))
 )

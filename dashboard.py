@@ -25,6 +25,7 @@ from typing import Optional
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
+import config as _config
 from config import (
     DB_PATH,
     QUEUE_DB_PATH,
@@ -1316,7 +1317,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function fetchData(forceDomRefresh = false) {
       try {
-        const res = await fetch('/api/stats?user=' + encodeURIComponent(currentProfile));
+        const res = await fetch('/api/stats?user=' + encodeURIComponent(currentProfile), {
+          headers: { 'X-Dashboard-Token': DASHBOARD_TOKEN }
+        });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
           showToast('Failed to load profile ' + currentProfile + ': ' + (errData.error || res.statusText), 'error', 4000);
@@ -2337,7 +2340,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const t0 = performance.now();
       try {
-        const res = await fetch('/api/search?q=' + encodeURIComponent(q) + '&user=' + encodeURIComponent(currentProfile), { signal });
+        const res = await fetch('/api/search?q=' + encodeURIComponent(q) + '&user=' + encodeURIComponent(currentProfile), {
+          signal,
+          headers: { 'X-Dashboard-Token': DASHBOARD_TOKEN }
+        });
         const data = await res.json();
         const t1 = performance.now();
         latLbl.innerText = `${(t1 - t0).toFixed(1)} ms (${data.tokens ? data.tokens.join(', ') : ''})`;
@@ -2695,6 +2701,44 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
         # Suppress noisy standard request logging
         pass
 
+    def _allowed_tailscale_logins(self) -> frozenset:
+        configured = getattr(self.server, "allowed_tailscale_logins", None)
+        if configured is not None:
+            return frozenset(
+                str(login).strip().lower()
+                for login in configured
+                if str(login).strip()
+            )
+        return _config.DASHBOARD_ALLOWED_TAILSCALE_LOGINS
+
+    def _require_tailscale_authorized(self) -> bool:
+        allowed = self._allowed_tailscale_logins()
+        if not allowed:
+            return True
+        login = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+        if login and login in allowed:
+            return True
+        parsed_path = urllib.parse.urlparse(self.path).path
+        if parsed_path.startswith("/api/") or self.command != "GET":
+            self._send_json(
+                {
+                    "status": "error",
+                    "error": "Forbidden",
+                    "message": "Access restricted to authorized Tailscale accounts.",
+                },
+                status=403,
+            )
+        else:
+            self._send_html(
+                "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                "<title>403 Forbidden</title></head>"
+                "<body><h1>403 Forbidden</h1>"
+                "<p>Access restricted to authorized Tailscale accounts.</p>"
+                "</body></html>",
+                status=403,
+            )
+        return False
+
     def _trusted_request(self):
         """Reject foreign Host headers (including DNS rebinding) and origins."""
         host = self.headers.get("Host", "")
@@ -2807,6 +2851,8 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
         return False
 
     def do_OPTIONS(self):
+        if not self._require_tailscale_authorized():
+            return
         if not self._trusted_request():
             self._send_json({"error": "Untrusted request origin or host"}, status=403)
             return
@@ -2824,6 +2870,8 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if not self._require_tailscale_authorized():
+            return
         if not self._trusted_request():
             self._send_json({"error": "Untrusted request origin or host"}, status=403)
             return
@@ -2832,7 +2880,10 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(url.query)
 
         if path == "/" or path == "/index.html":
-            if not self._verify_auth():
+            # In standard (non-Tailscale) mode require token auth on GET /.
+            # When Tailscale allowlist opt-in is enabled, _require_tailscale_authorized()
+            # has already verified the user; /api/* endpoints still require the token for CSRF protection.
+            if not self._allowed_tailscale_logins() and not self._verify_auth():
                 self._send_html(
                     "<!DOCTYPE html><html><head><title>401 Unauthorized</title></head>"
                     "<body><h1>401 Unauthorized</h1>"
@@ -2868,6 +2919,13 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
             self._send_bytes(body, "image/svg+xml", status=200, cache_control="public, max-age=86400")
             return
 
+        if path in ("/api/stats", "/api/search") and not self._verify_auth():
+            self._send_json(
+                {"status": "error", "error": "Unauthorized", "message": "Missing or invalid dashboard token."},
+                status=401,
+            )
+            return
+
         user = params.get("user", ["ubuntu"])[0]
         if path == "/api/stats":
             self._handle_stats(user)
@@ -2881,6 +2939,8 @@ class MemoryDashboardHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not Found"}, status=404)
 
     def do_POST(self):
+        if not self._require_tailscale_authorized():
+            return
         if not self._trusted_request():
             self._send_json({"error": "Untrusted request origin or host"}, status=403)
             return
