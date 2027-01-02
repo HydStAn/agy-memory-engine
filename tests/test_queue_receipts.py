@@ -271,29 +271,6 @@ class TestQueueReceiptsAndClaims(unittest.TestCase):
         batch_id_passed = mock_sync.call_args.kwargs["batch_id"]
         self.assertTrue(batch_id_passed.startswith("batch_"))
 
-    @patch("memory_worker.send_telegram_notification")
-    @patch("memory_worker.sync_turn")
-    def test_notification_delivery_failure_separate_from_extraction(self, mock_sync, mock_notify):
-        """Telegram notification delivery failure must NOT roll back or fail the committed memory batch."""
-        mock_sync.return_value = {
-            "facts": [{"id": "fact_1", "fact": "Persisted fact"}],
-            "episodes": [],
-            "learnings": [],
-            "entity_links": []
-        }
-        mock_notify.side_effect = RuntimeError("Telegram network unreachable")
-
-        enqueue_turn("Notify fail prompt", "Notify resp", source="telegram", chat_id="chat_notify", db_path=self.db_path)
-
-        committed = process_queue(batch_size=10, notify=True, db_path=self.db_path)
-        self.assertEqual(committed, 1)
-
-        # Turn is successfully marked processed despite notification failure
-        recent = get_recent_turns(limit=5, db_path=self.db_path)
-        self.assertEqual(len(recent), 1)
-        self.assertEqual(recent[0]["status"], "processed")
-        self.assertIsNone(recent[0]["error"])
-
     @patch("memory_worker.sync_turn")
     def test_committed_count_vs_attempted_count(self, mock_sync):
         """process_queue must return the actual committed count, not attempted count."""

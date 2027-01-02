@@ -693,7 +693,7 @@ class TestConfigModule(unittest.TestCase):
 # Sample configuration
 AGY_MEMORY_MODEL=gemini-custom-flash
 AGY_MEMORY_INACTIVITY_SECONDS=120
-AGY_MEMORY_TELEGRAM_CHAT_ID="12345678"
+AGY_MEMORY_MAX_WAIT_SECONDS="900"
 """)
             tf_path = Path(tf.name)
 
@@ -701,7 +701,7 @@ AGY_MEMORY_TELEGRAM_CHAT_ID="12345678"
             parsed = config._load_env_file(tf_path)
             self.assertEqual(parsed.get("AGY_MEMORY_MODEL"), "gemini-custom-flash")
             self.assertEqual(parsed.get("AGY_MEMORY_INACTIVITY_SECONDS"), "120")
-            self.assertEqual(parsed.get("AGY_MEMORY_TELEGRAM_CHAT_ID"), "12345678")
+            self.assertEqual(parsed.get("AGY_MEMORY_MAX_WAIT_SECONDS"), "900")
         finally:
             if tf_path.exists():
                 tf_path.unlink()

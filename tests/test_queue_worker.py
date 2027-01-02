@@ -6,7 +6,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _test_environment  # noqa: F401
 
 import unittest
-import unittest.mock
 import os
 import tempfile
 import sqlite3
@@ -23,7 +22,6 @@ from queue_manager import (
     mark_turn_status,
     prune_processed_turns
 )
-from memory_worker import format_notification
 
 
 class TestQueueManager(unittest.TestCase):
@@ -100,45 +98,6 @@ class TestQueueManager(unittest.TestCase):
             self.assertEqual(t["batch_id"], batch_name)
             self.assertEqual(t["extracted_summary"], "2 facts extracted")
             self.assertIsNotNone(t["processed_at"])
-
-
-class TestWorkerNotification(unittest.TestCase):
-    def test_format_notification(self):
-        changes = {
-            "facts": [{"id": "user.test.dog", "category": "user", "fact": "Golden Retriever 4 Jahre", "is_update": False}],
-            "episodes": [{"id": "travel.foehr_2026", "topic": "travel", "title": "Föhr Urlaub", "is_update": True}],
-            "learnings": [{"id": "finance.investing", "category": "finance", "insight": "80/20 Allokation", "is_update": False}],
-            "entity_links": [{"source": "infra.beelink", "target": "service.immich", "relation": "hosts"}]
-        }
-        msg = format_notification(changes)
-        self.assertIn("Autonomous memory updated", msg)
-        self.assertIn("Golden Retriever 4 Jahre", msg)
-        self.assertIn("Föhr Urlaub", msg)
-    @unittest.mock.patch("subprocess.run")
-    def test_send_telegram_notification(self, mock_run):
-        import memory_worker
-        mock_run.return_value.returncode = 0
-
-        mock_bin = unittest.mock.MagicMock()
-        mock_bin.exists.return_value = True
-        mock_bin.__str__.return_value = "/mock/bin/send_telegram.py"
-
-        with unittest.mock.patch.object(memory_worker, "SEND_TELEGRAM_BIN", mock_bin):
-            # When chat_id is None, should route to --reports
-            memory_worker.send_telegram_notification("Test Message", chat_id=None)
-            mock_run.assert_called_once()
-            cmd = mock_run.call_args[0][0]
-            self.assertIn("--reports", cmd)
-            self.assertIn("Test Message", cmd)
-
-            # When chat_id is provided, should route to --chat-id
-            mock_run.reset_mock()
-            memory_worker.send_telegram_notification("Test Message 2", chat_id="12345")
-            mock_run.assert_called_once()
-            cmd2 = mock_run.call_args[0][0]
-            self.assertIn("--chat-id", cmd2)
-            self.assertIn("12345", cmd2)
-            self.assertNotIn("--reports", cmd2)
 
 
 if __name__ == "__main__":

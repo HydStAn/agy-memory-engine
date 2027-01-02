@@ -136,15 +136,6 @@ JEV_GATE_TIMEOUT = _JEV_TIMEOUT if _JEV_TIMEOUT is not None else 6.0
 JEV_GATE_MIN_ITEMS = int(_JEV_MIN_ITEMS) if _JEV_MIN_ITEMS is not None else 3
 JEV_GATE_MIN_CHARS = int(_JEV_MIN_CHARS) if _JEV_MIN_CHARS is not None else 600
 
-# --- Telegram Notifications ---
-DEFAULT_TELEGRAM_CHAT_ID = get_config("AGY_MEMORY_TELEGRAM_CHAT_ID", "")
-SEND_TELEGRAM_BIN = Path(os.path.expanduser(
-    get_config(
-        "AGY_MEMORY_TELEGRAM_BIN",
-        shutil.which("notify.py") or shutil.which("send_telegram.py") or str(Path.home() / "bin" / "notify.py")
-    )
-))
-
 # --- Real-Time Debug Dashboard ---
 DASHBOARD_ENABLED = get_config("AGY_MEMORY_DEBUG_DASHBOARD", "false").lower() in ("true", "1", "yes", "on")
 DASHBOARD_PORT = int(get_config("AGY_MEMORY_DASHBOARD_PORT", "8085"))

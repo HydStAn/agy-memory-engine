@@ -13,7 +13,6 @@ import fcntl
 import argparse
 import datetime
 import uuid
-import subprocess
 from pathlib import Path
 
 # Add memory engine directory to path
@@ -34,7 +33,6 @@ from agy_memory import is_trivial_prompt, sync_turn
 from config import (
     INACTIVITY_THRESHOLD_SECONDS,
     MAX_WAIT_THRESHOLD_SECONDS,
-    SEND_TELEGRAM_BIN,
     WORKER_BATCH_SIZE,
     CLAIM_BATCH_SIZE
 )
@@ -42,70 +40,6 @@ from config import (
 from agy_memory import SyncBusyError, SyncExtractionError
 
 LOCK_FILE = Path(os.environ.get("AGY_WORKER_LOCK_PATH", str(Path(QUEUE_DB_PATH).with_suffix(".worker.lock"))))
-
-
-def send_telegram_notification(message: str, chat_id: str = None) -> bool:
-    """Send an informative notification via notify.py (fallback: send_telegram.py)."""
-    if SEND_TELEGRAM_BIN.exists():
-        try:
-            cmd = ["python3", str(SEND_TELEGRAM_BIN)]
-            if chat_id:
-                cmd.extend(["--chat-id", str(chat_id)])
-            else:
-                cmd.append("--reports")
-            cmd.append(message)
-            res = subprocess.run(
-                cmd,
-                capture_output=True, text=True, timeout=15
-            )
-            return res.returncode == 0
-        except Exception as e:
-            sys.stderr.write(f"Failed to send telegram notification: {e}\n")
-            return False
-    return False
-
-
-def format_notification(changes: dict) -> str:
-    """Format extracted memory changes into an ultra-compact Telegram notification with descriptive texts."""
-    facts = changes.get("facts", [])
-    episodes = changes.get("episodes", [])
-    learnings = changes.get("learnings", [])
-    links = changes.get("entity_links", [])
-
-    total_count = len(facts) + len(episodes) + len(learnings) + len(links)
-    if total_count == 0:
-        return ""
-
-    counts_summary = []
-    if facts: counts_summary.append(f"{len(facts)} fact{'s' if len(facts) > 1 else ''}")
-    if episodes: counts_summary.append(f"{len(episodes)} episode{'s' if len(episodes) > 1 else ''}")
-    if learnings: counts_summary.append(f"{len(learnings)} learning{'s' if len(learnings) > 1 else ''}")
-    if links: counts_summary.append(f"{len(links)} link{'s' if len(links) > 1 else ''}")
-
-    lines = [f"🧠 *Autonomous memory updated* (`{', '.join(counts_summary)}`)"]
-
-    items = []
-    for f in facts:
-        icon = "🔄" if f.get("is_update") else "➕"
-        text = f.get("fact", "").replace("\n", " ").strip()
-        short_text = (text[:80] + "…") if len(text) > 80 else text
-        items.append(f"{icon} {short_text}")
-
-    for ep in episodes:
-        icon = "🔄" if ep.get("is_update") else "➕"
-        title = ep.get("title", "").strip() or ep.get("id")
-        items.append(f"{icon} {title}")
-
-    for lr in learnings:
-        icon = "🔄" if lr.get("is_update") else "➕"
-        text = lr.get("insight", "").replace("\n", " ").strip()
-        short_text = (text[:80] + "…") if len(text) > 80 else text
-        items.append(f"{icon} {short_text}")
-
-    if items:
-        lines.append("• " + "\n• ".join(items))
-
-    return "\n\n".join(lines).strip()
 
 
 def should_process_queue(force: bool = False, db_path: str | None = None) -> tuple[bool, str]:
@@ -137,12 +71,13 @@ def should_process_queue(force: bool = False, db_path: str | None = None) -> tup
 _LAST_RUN_FAILED_COUNT = 0
 
 
-def process_queue(batch_size: int = WORKER_BATCH_SIZE, notify: bool = True, db_path: str | None = None) -> int:
+def process_queue(batch_size: int = WORKER_BATCH_SIZE, notify: bool = False, db_path: str | None = None) -> int:
     """Process pending conversation batches partitioned strictly by (source, chat_id).
 
     Uses atomic batch claims with expiring recoverable leases and durable batch IDs.
     Returns the actual count of committed/acknowledged turns.
     """
+    _ = notify
     if db_path is None:
         db_path = QUEUE_DB_PATH
 
@@ -219,7 +154,6 @@ def process_queue(batch_size: int = WORKER_BATCH_SIZE, notify: bool = True, db_p
             if not isinstance(changes, dict) or any(not isinstance(changes.get(key), list) for key in keys):
                 raise SyncExtractionError("sync_turn did not confirm a successful extraction")
 
-            has_changes = any(bool(changes.get(k)) for k in keys)
             summary_parts = []
             if changes.get("facts"): summary_parts.append(f"{len(changes['facts'])} facts")
             if changes.get("episodes"): summary_parts.append(f"{len(changes['episodes'])} episodes")
@@ -244,17 +178,6 @@ def process_queue(batch_size: int = WORKER_BATCH_SIZE, notify: bool = True, db_p
                 _LAST_RUN_FAILED_COUNT += len(group_turns)
                 continue
 
-            # Notification delivery is separate from extraction and acknowledgement
-            if has_changes and notify and source == "telegram" and chat_id:
-                msg = format_notification(changes)
-                if msg:
-                    try:
-                        delivered = send_telegram_notification(msg, chat_id=str(chat_id))
-                        if not delivered:
-                            sys.stderr.write(f"Notification delivery failed for committed batch {batch_id}; extraction will not be replayed for delivery.\n")
-                    except Exception as error:
-                        sys.stderr.write(f"Notification delivery failed: {error}\n")
-
         except Exception as e:
             sys.stderr.write(f"Error during batch sync for ({source}, {chat_id}): {e}\n")
             _LAST_RUN_FAILED_COUNT += len(group_turns)
@@ -269,7 +192,7 @@ def main(db_path: str | None = None):
     parser = argparse.ArgumentParser(description="Autonomous Calm AGY Memory Queue Worker")
     parser.add_argument("--batch-size", type=int, default=WORKER_BATCH_SIZE, help="Total turns to process per run, across multiple claims")
     parser.add_argument("--force", action="store_true", help="Force processing regardless of 5m idle or 15m timer")
-    parser.add_argument("--no-notify", action="store_true", help="Disable Telegram notification")
+    parser.add_argument("--no-notify", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     effective_db_path = db_path if db_path is not None else QUEUE_DB_PATH
@@ -295,7 +218,7 @@ def main(db_path: str | None = None):
         if not can_run:
             sys.exit(0)
 
-        count = process_queue(batch_size=args.batch_size, notify=not args.no_notify, db_path=effective_db_path)
+        count = process_queue(batch_size=args.batch_size, db_path=effective_db_path)
         if count > 0:
             print(f"Memory Worker: Processed batch of {count} turn(s) ({reason}).")
 

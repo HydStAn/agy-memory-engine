@@ -2395,7 +2395,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         bulletPoints: [
           '⚡ Groups pending turns into a shared batch',
           '🧠 Runs Gemini LLM multi-layer extraction',
-          '📨 Sends Telegram batch summary notification'
+          '💾 Commits extracted facts, episodes & learnings to SQLite'
         ],
         confirmText: 'Process Batch Now',
         onConfirm: async () => {

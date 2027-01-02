@@ -148,9 +148,8 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
             enqueue_turn('Remember this conversation', 'same prefix ' * 100 + suffix, db_path=self.db_path)
         self.assertEqual(len(get_pending_turns(db_path=self.db_path)), 2)
 
-    @patch("memory_worker.send_telegram_notification")
     @patch("memory_worker.sync_turn")
-    def test_partitioning_by_source_and_chat(self, mock_sync, mock_notify):
+    def test_partitioning_by_source_and_chat(self, mock_sync):
         """Batches must be partitioned strictly by (source, chat_id)."""
         mock_sync.return_value = {
             "facts": [{"id": "f1", "fact": "Fact 1"}],
@@ -180,14 +179,8 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
         self.assertIn("Chat B turn 1", second_call_prompt)
         self.assertNotIn("Chat A turn 1", second_call_prompt)
 
-        # Notifications should be routed to each respective chat
-        self.assertEqual(mock_notify.call_count, 2)
-        notified_chats = {call.kwargs["chat_id"] for call in mock_notify.call_args_list}
-        self.assertEqual(notified_chats, {"100", "200"})
-
-    @patch("memory_worker.send_telegram_notification")
     @patch("memory_worker.sync_turn")
-    def test_sync_busy_error_retains_pending(self, mock_sync, mock_notify):
+    def test_sync_busy_error_retains_pending(self, mock_sync):
         """When sync_turn raises SyncBusyError, turns stay pending with error and timestamp."""
         mock_sync.side_effect = SyncBusyError("Database locked by another worker")
 
@@ -207,12 +200,8 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
         self.assertIn("Database locked", recent[0]["error"])
         self.assertIsNotNone(recent[0]["processed_at"])
 
-        # No telegram notification sent on error
-        mock_notify.assert_not_called()
-
-    @patch("memory_worker.send_telegram_notification")
     @patch("memory_worker.sync_turn")
-    def test_sync_extraction_error_retains_pending(self, mock_sync, mock_notify):
+    def test_sync_extraction_error_retains_pending(self, mock_sync):
         """When sync_turn raises SyncExtractionError, turns stay pending with error."""
         mock_sync.side_effect = SyncExtractionError("Invalid model JSON output")
 
@@ -228,11 +217,9 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
         self.assertEqual(recent[0]["status"], "pending")
         self.assertIn("Invalid model JSON", recent[0]["error"])
         self.assertIsNotNone(recent[0]["processed_at"])
-        mock_notify.assert_not_called()
 
-    @patch("memory_worker.send_telegram_notification")
     @patch("memory_worker.sync_turn")
-    def test_partition_error_isolation(self, mock_sync, mock_notify):
+    def test_partition_error_isolation(self, mock_sync):
         """One partition failure must not prevent another partition from succeeding."""
         def fake_sync(user_prompt, **kwargs):
             if "Chat Error" in user_prompt:
@@ -262,40 +249,8 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
         self.assertIsNone(ok_turn["error"])
         self.assertIn("1 facts", ok_turn["extracted_summary"])
 
-        # Notification sent ONLY for ok_chat
-        self.assertEqual(mock_notify.call_count, 1)
-        self.assertEqual(mock_notify.call_args[1]["chat_id"], "ok_chat")
-
-    @patch("memory_worker.send_telegram_notification")
     @patch("memory_worker.sync_turn")
-    def test_telegram_notification_source_filter(self, mock_sync, mock_notify):
-        """Telegram notification is only sent for source='telegram' and with valid chat_id."""
-        mock_sync.return_value = {
-            "facts": [{"id": "f.cli", "fact": "CLI fact"}],
-            "episodes": [],
-            "learnings": [],
-            "entity_links": []
-        }
-
-        # CLI source should not trigger telegram notification
-        enqueue_turn("CLI msg", "CLI resp", source="cli", chat_id="12345", db_path=self.db_path)
-        process_queue(batch_size=10, notify=True, db_path=self.db_path)
-        mock_notify.assert_not_called()
-
-        # Telegram source without chat_id should not notify
-        enqueue_turn("Telegram no chat", "Resp", source="telegram", chat_id=None, db_path=self.db_path)
-        process_queue(batch_size=10, notify=True, db_path=self.db_path)
-        mock_notify.assert_not_called()
-
-        # Telegram source with chat_id should notify
-        enqueue_turn("Telegram valid", "Resp", source="telegram", chat_id="8888", db_path=self.db_path)
-        process_queue(batch_size=10, notify=True, db_path=self.db_path)
-        mock_notify.assert_called_once()
-        self.assertEqual(mock_notify.call_args[1]["chat_id"], "8888")
-
-    @patch("memory_worker.send_telegram_notification")
-    @patch("memory_worker.sync_turn")
-    def test_clean_extraction_zero_items_marked_processed(self, mock_sync, mock_notify):
+    def test_clean_extraction_zero_items_marked_processed(self, mock_sync):
         """A clean extraction with 0 items must be marked processed, not pending or failed."""
         mock_sync.return_value = {"facts": [], "episodes": [], "learnings": [], "entity_links": []}
 
@@ -308,11 +263,9 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
         self.assertEqual(recent[0]["status"], "processed")
         self.assertEqual(recent[0]["extracted_summary"], "No persistent entities found")
         self.assertIsNone(recent[0]["error"])
-        mock_notify.assert_not_called()
 
-    @patch("memory_worker.send_telegram_notification")
     @patch("memory_worker.sync_turn")
-    def test_retry_success_clears_error(self, mock_sync, mock_notify):
+    def test_retry_success_clears_error(self, mock_sync):
         """A turn that initially failed should clear its error upon successful retry."""
         mock_sync.side_effect = SyncBusyError("Lock busy")
         enqueue_turn("Retry prompt", "Retry resp", source="telegram", chat_id="444", db_path=self.db_path)
@@ -344,7 +297,6 @@ class TestWorkerPartitioningAndErrorHandling(unittest.TestCase):
         self.assertEqual(recent_after[0]["status"], "processed")
         self.assertIsNone(recent_after[0]["error"])
         self.assertIn("1 facts", recent_after[0]["extracted_summary"])
-        mock_notify.assert_called_once_with(mock_notify.call_args[0][0], chat_id="444")
 
 
 class TestTurnSizeCap(unittest.TestCase):
