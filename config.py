@@ -141,7 +141,7 @@ DEFAULT_TELEGRAM_CHAT_ID = get_config("AGY_MEMORY_TELEGRAM_CHAT_ID", "")
 SEND_TELEGRAM_BIN = Path(os.path.expanduser(
     get_config(
         "AGY_MEMORY_TELEGRAM_BIN",
-        shutil.which("send_telegram.py") or str(Path.home() / "bin" / "send_telegram.py")
+        shutil.which("notify.py") or shutil.which("send_telegram.py") or str(Path.home() / "bin" / "notify.py")
     )
 ))
 

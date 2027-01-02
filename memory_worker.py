@@ -45,7 +45,7 @@ LOCK_FILE = Path(os.environ.get("AGY_WORKER_LOCK_PATH", str(Path(QUEUE_DB_PATH).
 
 
 def send_telegram_notification(message: str, chat_id: str = None) -> bool:
-    """Send an informative notification to Telegram via send_telegram.py."""
+    """Send an informative notification via notify.py (fallback: send_telegram.py)."""
     if SEND_TELEGRAM_BIN.exists():
         try:
             cmd = ["python3", str(SEND_TELEGRAM_BIN)]
